@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Rechecks the soundness theorems and the proofs that `tally` built in the tests: exports them and runs
 # three checkers that come with Lean. `TallyTest/Large.lean` is left out, because exporting its
-# million-step traces takes too long. Run `lake build` first. Needs Lean v4.38.0-rc2 or newer: older
+# million-step traces takes too long, and `Readme.lean` and `Reject.lean`, because they have
+# nothing new to check. Run `lake build` first. Needs Lean v4.38.0-rc2 or newer: older
 # versions also work, but take minutes to write the large numbers.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,9 +27,14 @@ check() {   # name, module, theorems
 }
 
 pids=()
-check soundness Tally Tally.trace_sound Tally.result_sound Tally.fuelFix_eq & pids+=($!)
-for t in Basic Bool Arith Interp Equations Stress; do
-  mapfile -t names < <(grep -oP '^(#guard_msgs in )?(set_option \S+ \S+ in )?theorem \K\S+' "TallyTest/$t.lean")
+check soundness Tally Tally.{goal_sound,trace_sound,result_sound,facts_sound,heap_sound,heap_nullary,heap_literal,Valid.gather,Valid.append,fuelFix_eq} & pids+=($!)
+for file in TallyTest/*.lean; do
+  t=$(basename "$file" .lean)
+  case $t in Large|Readme|Reject|Traced) continue;; esac
+  # all tests at once would need too much memory
+  while [ "$(jobs -rp | wc -l)" -ge "$(nproc)" ]; do sleep 0.1; done
+  namespace=$(grep -oP '^namespace \K\S+' "$file" || true)
+  mapfile -t names < <(grep -oP '^((un)?traced |stepwise |#guard_msgs in )?(set_option \S+ \S+ in )*theorem \K\S+' "$file" | sed "s/^/${namespace:+$namespace.}/")
   check "$t" "TallyTest.$t" "${names[@]}" & pids+=($!)
 done
 status=0
