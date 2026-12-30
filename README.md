@@ -36,6 +36,27 @@ theorem primes_below_500 : ((List.range 500).filter fun i => i ≥ 2 && (sieve 5
 
 **Status: early.** Tested with Lean v4.37.1 and v4.38.0-rc2, from the same source.
 
+## Installation
+
+`tally` needs nothing besides Lean. Add it to your project's `lakefile.toml`:
+
+```toml
+[[require]]
+name = "tally"
+git = "https://github.com/pirapira/lean-tally"
+rev = "v0.0.1"
+```
+
+or to its `lakefile.lean`:
+
+```lean
+require tally from git
+  "https://github.com/pirapira/lean-tally" @ "v0.0.1"
+```
+
+Then run `lake update tally`, and write `import Tally` in your file. If your project uses Lean v4.37.1, run
+`lake update --keep-toolchain tally` instead: without the option, Lake moves the project to v4.38.0-rc2.
+
 ## Usage
 
 | | |
