@@ -9,7 +9,7 @@ def sumR (b a : Nat) : Nat := if b = 0 then a else sumR (b - 1) (a + b)
 #guard_msgs in example : sumR 100 0 = 5051 := by tally
 
 -- hand-made traces for `sumR 3 0`: columns b = 3,2,1,0 and a = 0,3,5,6
-def T : Tree := .ite (.eq (.reg 0) (.const 0)) (.ret (.reg 1))
+def T : Tree Nat := .ite (.eq (.reg 0) (.const 0)) (.ret fun s => s 1)
   (.call [.sub (.reg 0) (.const 1), .add (.reg 1) (.reg 0)])
 def col (xs : List Nat) : Nat := xs.foldr (fun x r => x + 18446744073709551616 * r) 0
 macro "kernel_true" : tactic => `(tactic| exact (by decide +kernel))

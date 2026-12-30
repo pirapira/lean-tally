@@ -11,8 +11,8 @@ namespace Tally
 
 /-- `k x`. Bignum operands are named with this instead of being forced with `forceN`: the kernel
 caches the value of `x`, so using it twice costs nothing, while forcing copies the number twice. -/
-def share {α : Type} (x : Nat) (k : Nat → α) : α := k x
-theorem share_eq {α : Type} (x : Nat) (k : Nat → α) : share x k = k x := by cases x <;> rfl
+def share {β : Type} (x : Nat) (k : Nat → β) : β := k x
+theorem share_eq {β : Type} (x : Nat) (k : Nat → β) : share x k = k x := by cases x <;> rfl
 def shareMap {α : Type} (f : Nat → Nat) (xs : List Nat) (k : List Nat → α) : α := k (xs.map f)
 theorem shareMap_eq {α : Type} (f : Nat → Nat) (xs : List Nat) (k : List Nat → α) :
     shareMap f xs k = k (xs.map f) := by cases xs <;> rfl
@@ -70,15 +70,18 @@ instance Cond.dec (s : State) : (c : Cond) → Decidable (c.denote s)
   | .and c d => @instDecidableAnd _ _ (Cond.dec s c) (Cond.dec s d)
   | .or c d => @instDecidableOr _ _ (Cond.dec s c) (Cond.dec s d)
 
-/-- the body of a tail-recursive function -/
-inductive Tree where
-  | ret (e : Exp)
+/-- The body of a tail-recursive function with results in `α`. -/
+inductive Tree (α : Type) where
+  /-- A result. Only the last state needs it, so it can be any function of the state. -/
+  | ret (g : State → α)
   /-- the recursive call; entry `i` is the new value of register `i` -/
   | call (es : List Exp)
-  | ite (c : Cond) (a b : Tree)
+  | ite (c : Cond) (a b : Tree α)
 
-def Tree.denote (F : State → Nat) (s : State) : Tree → Nat
-  | .ret e => e.eval s
+variable {α : Type}
+
+def Tree.denote (F : State → α) (s : State) : Tree α → α
+  | .ret g => g s
   | .call es => F fun i => (es.getD i (.const 0)).eval s
   | .ite c a b => if c.denote s then a.denote F s else b.denote F s
 
@@ -116,7 +119,7 @@ def allB : Nat → (Nat → Bool) → Bool
   | n+1, p => p n && allB n p
 
 /-- `m` marks, with 0/1 lanes, the steps that reach this subtree. `S i` is column `i` one step later. -/
-def Tree.check (o h : Nat) (P S : State) (r : Nat) : Tree → Nat → Bool
+def Tree.check (o h : Nat) (P S : State) (r : Nat) : Tree α → Nat → Bool
   | .ret _, m => Nat.beq m 0
   | .call es, m => Nat.ble es.length r && share (m * 18446744073709551615) fun M =>
       allB r fun i => (es.getD i (.const 0)).peval o h P fun v => Nat.beq (v &&& M) (S i &&& M)
@@ -124,13 +127,13 @@ def Tree.check (o h : Nat) (P S : State) (r : Nat) : Tree → Nat → Bool
       a.check o h P S r m1 && b.check o h P S r m2
 
 /-- the last state returns `v` -/
-def Tree.outB (s : State) (v : Nat) : Tree → Bool
-  | .ret e => Nat.beq (e.eval s) v
+def Tree.outB [DecidableEq α] (s : State) (v : α) : Tree α → Bool
+  | .ret g => decide (g s = v)
   | .call _ => false
   | .ite c a b => if c.denote s then a.outB s v else b.outB s v
 
 /-- `Rs`: one packed column per register, with `n+1` rows. `s0`: the initial state. -/
-def traceCheck (T : Tree) (Rs s0 : List Nat) (n v : Nat) : Bool :=
+def traceCheck [DecidableEq α] (T : Tree α) (Rs s0 : List Nat) (n : Nat) (v : α) : Bool :=
   share (1 <<< (64*n)) fun Wn =>   -- not `2^(64*n)`: the kernel's size guard overestimates powers
   share ((Wn - 1) / 18446744073709551615) fun o => share (o * ℍ) fun h =>
   shareMap (fun R => R % Wn) Rs fun Ps => shareMap (fun R => R >>> 64 % Wn) Rs fun Ss =>
@@ -306,11 +309,11 @@ theorem Cond.peval_sound (G : Good n ρ o h P) (c : Cond) : ∀ (k : Nat → Boo
 
 theorem Tree.check_sound (G : Good n ρ o h P) {S : State} {r : Nat}
     (hS : ∀ i, S i = pack (fun t => ρ (t+1) i) n) (hS' : ∀ i t, ρ (t+1) i < 𝕎)
-    (hr : ∀ i t, r ≤ i → ρ t i = 0) (F : State → Nat) (T : Tree) :
+    (hr : ∀ i t, r ≤ i → ρ t i = 0) (F : State → α) (T : Tree α) :
     ∀ (μ : Nat → Nat), (∀ t, t < n → μ t ≤ 1) → T.check o h P S r (pack μ n) = true →
       ∀ t, t < n → μ t = 1 → T.denote F (ρ t) = F (ρ (t+1)) := by
   induction T with
-  | ret e =>
+  | ret g =>
     intro μ hμ H t ht h1
     rw [check, Nat.beq_eq, ← pack_zero n] at H
     have := pack_inj (fun t ht => Nat.lt_of_le_of_lt (hμ t ht) (by decide)) (fun _ _ => by decide) H t ht
@@ -347,10 +350,10 @@ theorem Tree.check_sound (G : Good n ρ o h P) {S : State} {r : Nat}
     · rename_i hc; exact ha (by simp [hc])
     · rename_i hc; exact hb (by simp [hc])
 
-theorem Tree.outB_sound (F : State → Nat) (s : State) (v : Nat) (T : Tree) (H : T.outB s v = true) :
+theorem Tree.outB_sound [DecidableEq α] (F : State → α) (s : State) (v : α) (T : Tree α) (H : T.outB s v = true) :
     T.denote F s = v := by
   induction T with
-  | ret e => exact Nat.eq_of_beq_eq_true H
+  | ret g => exact of_decide_eq_true H
   | call es => exact absurd H (by simp [outB])
   | ite c a b iha ihb =>
     rw [outB] at H; rw [denote]
@@ -364,8 +367,8 @@ theorem getD_map {f : Nat → Nat} (hf : f 0 = 0) (l : List Nat) (i : Nat) :
   cases l[i]? <;> simp [hf]
 
 /-- An accepted trace computes `F`, for every `F` that satisfies the code equation `hF`. -/
-theorem trace_sound {F : State → Nat} (T : Tree) (hF : ∀ s, F s = T.denote F s)
-    (Rs s0 : List Nat) (n v : Nat) (H : traceCheck T Rs s0 n v = true) :
+theorem trace_sound [DecidableEq α] {F : State → α} (T : Tree α) (hF : ∀ s, F s = T.denote F s)
+    (Rs s0 : List Nat) (n : Nat) (v : α) (H : traceCheck T Rs s0 n v = true) :
     F (fun i => s0.getD i 0) = v := by
   have h64 : ∀ R : Nat, R >>> 64 = R / 𝕎 := fun R => by
     rw [Nat.shiftRight_eq_div_pow]

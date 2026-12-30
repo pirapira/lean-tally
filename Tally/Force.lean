@@ -46,4 +46,10 @@ theorem iteB_le {α : Type} (a b : Nat) (x y : α) : iteB (Nat.ble a b) x y = if
 theorem iteB_lt {α : Type} (a b : Nat) (x y : α) :
     iteB (Nat.ble (Nat.succ a) b) x y = if a < b then x else y := iteB_le (a+1) b x y
 
+/-- `iteB` for conditions `b = true`. A separate constant, so that `iteBool_eq` cannot apply to the
+comparisons that `iteB_eq` and the others are about. -/
+noncomputable def iteBool {α : Type} (b : Bool) (x y : α) : α := Bool.rec (motive := fun _ => α) y x b
+theorem iteBool_eq {α : Type} (b : Bool) (x y : α) : iteBool b x y = if b = true then x else y := by
+  cases b <;> rfl
+
 end Tally

@@ -1,6 +1,7 @@
 import Lean
 import Tally.Force
 import Tally.Lang
+import Tally.Norm
 
 /-!
 # The `tally` tactic
@@ -12,7 +13,6 @@ open Lean Meta Elab Tactic
 
 deriving instance ToExpr for Exp
 deriving instance ToExpr for Cond
-deriving instance ToExpr for Tree
 
 initialize registerTraceClass `tally
 
@@ -68,28 +68,78 @@ partial def reifyCond (xs : Array Expr) (e : Expr) : MetaM Cond := do
   | Or c d => return .or (← reifyCond xs c) (← reifyCond xs d)
   | _ => throwError "this condition is not supported:{indentExpr e}"
 
-partial def reifyTree (f : Expr) (xs : Array Expr) (e : Expr) : MetaM Tree := do
+/-- Lemmas that turn `Bool` conditions into the propositions that `reifyCond` understands. -/
+private def condLemmas : List Name :=
+  [``beq_iff_eq, ``bne_iff_ne, ``beq_eq_false_iff_ne, ``bne_eq_false_iff_eq, ``Bool.and_eq_true, ``Bool.or_eq_true,
+   ``Bool.and_eq_false_iff, ``Bool.or_eq_false_iff, ``Bool.not_eq_true', ``Bool.not_eq_false', ``Bool.not_eq_true,
+   ``Bool.not_eq_false, ``decide_eq_true_eq, ``decide_eq_false_iff_not, ``Nat.beq_eq, ``Nat.ble_eq, ``Nat.blt_eq]
+
+/-- `c'` in the fragment of `reifyCond`, and a proof of `c = c'` -/
+def normCond (xs : Array Expr) (c : Expr) : MetaM (Cond × Expr × Expr) := do
+  try return (← reifyCond xs c, c, ← mkEqRefl c)
+  catch _ =>
+    let thms ← condLemmas.foldlM (·.addConst ·) ({} : SimpTheorems)
+    let ctx ← Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
+    let (res, _) ← simp c ctx
+    return (← reifyCond xs res.expr, res.expr, ← res.getProof)
+
+/-- a reified body -/
+structure Reified where
+  /-- used to run the program; results are left out -/
+  run : Tree Unit
+  /-- the `Tree α` for the proof, a function of the state `#0` only inside results -/
+  tree : Expr
+  /-- the body in `if` form … -/
+  body : Expr
+  /-- … and a proof that the source body equals it -/
+  proof : Expr
+
+/-- Reifies the body `e` of `f`, whose arguments are `xs`. -/
+partial def reifyTree (f : Expr) (xs : Array Expr) (α : Expr) (e : Expr) : MetaM Reified := do
   let e := e.consumeMData.headBeta
-  if let .letE _ _ v b _ := e then return ← reifyTree f xs (b.instantiate1 v)
-  let branch (b : Expr) : MetaM Tree := do
+  if let .letE _ _ v b _ := e then return ← reifyTree f xs α (b.instantiate1 v)
+  let hasCall (e : Expr) := (e.find? (· == f)).isSome
+  let branch (b : Expr) : MetaM Expr := do
     let .lam _ _ b _ := b | throwError "unexpected `dite` branch{indentExpr b}"
     if b.hasLooseBVars then throwError "a branch uses the proof of its condition:{indentExpr e}"
-    reifyTree f xs b
+    return b
+  let ret (e : Expr) : MetaM Reified := do
+    let g := .lam `s (mkConst ``State) (e.replaceFVars xs ((Array.range xs.size).map fun i => mkApp (mkBVar 0) (mkRawNatLit i))) .default
+    return { run := .ret fun _ => (), tree := mkApp2 (mkConst ``Tree.ret) α g, body := e, proof := ← mkEqRefl e }
+  let node (c : Expr) (x y : Expr) (lem : Expr → Reified → Reified → MetaM Expr) : MetaM Reified := do
+    let (c, c', hc) ← normCond xs c
+    let a ← reifyTree f xs α x
+    let b ← reifyTree f xs α y
+    let body ← mkAppOptM ``ite #[α, c', none, a.body, b.body]
+    let proof ← mkExpectedTypeHint (← lem hc a b) (← mkEq e body)
+    return { run := .ite c a.run b.run, tree := mkApp4 (mkConst ``Tree.ite) α (toExpr c) a.tree b.tree, body, proof }
+  let isTrue (b : Expr) := mkEq b (mkConst ``true)
+  if !hasCall e && !e.isAppOf ``ite && !e.isAppOf ``dite && !e.isAppOf ``cond then return ← ret e
   match_expr e with
-  | ite _ c _ a b => return .ite (← reifyCond xs c) (← reifyTree f xs a) (← reifyTree f xs b)
-  | dite _ c _ a b => return .ite (← reifyCond xs c) (← branch a) (← branch b)
+  | ite _ c _ x y => node c x y fun hc a b => mkAppM ``ite_norm #[hc, a.proof, b.proof]
+  | dite _ c _ x y => node c (← branch x) (← branch y) fun hc a b => mkAppM ``ite_norm #[hc, a.proof, b.proof]
+  | cond _ b x y => node (← isTrue b) x y fun hc a b => mkAppM ``cond_norm #[hc, a.proof, b.proof]
+  | and x y =>
+    if hasCall x && hasCall y then throwError "not tail-recursive:{indentExpr e}"
+    if hasCall y then node (← isTrue x) y (mkConst ``false) fun hc a _ => mkAppM ``and_norm #[hc, a.proof]
+    else node (← isTrue y) x (mkConst ``false) fun hc a _ => mkAppM ``and_norm_left #[hc, a.proof]
+  | or x y =>
+    if hasCall x && hasCall y then throwError "not tail-recursive:{indentExpr e}"
+    if hasCall y then node (← isTrue x) (mkConst ``true) y fun hc _ b => mkAppM ``or_norm #[hc, b.proof]
+    else node (← isTrue y) (mkConst ``true) x fun hc _ b => mkAppM ``or_norm_left #[hc, b.proof]
   | _ =>
-    if e.getAppFn == f then
-      unless e.getAppNumArgs == xs.size do throwError "partial application of the function in{indentExpr e}"
-      return .call (← e.getAppArgs.mapM (reifyExp xs)).toList
-    if (e.find? (· == f)).isSome then throwError "not tail-recursive:{indentExpr e}"
-    return .ret (← reifyExp xs e)
+    unless e.getAppFn == f do throwError "not tail-recursive:{indentExpr e}"
+    unless e.getAppNumArgs == xs.size do throwError "partial application of the function in{indentExpr e}"
+    if e.getAppArgs.any hasCall then throwError "not tail-recursive:{indentExpr e}"
+    let es := (← e.getAppArgs.mapM (reifyExp xs)).toList
+    return { run := .call es, tree := mkApp2 (mkConst ``Tree.call) α (toExpr es), body := e, proof := ← mkEqRefl e }
 
 /-! ## Running the program -/
 
-def Tree.step (s : State) : Tree → Except Nat (List Nat)
-  | .ret e => .error (e.eval s)
-  | .call es => .ok (es.map (·.eval s))
+/-- the next state, or `none` at a result -/
+def Tree.step {α : Type} (s : State) : Tree α → Option (List Nat)
+  | .ret _ => none
+  | .call es => some (es.map (·.eval s))
   | .ite c a b => if c.denote s then a.step s else b.step s
 
 /-- packs a column, 64 bits per entry -/
@@ -98,18 +148,18 @@ partial def packColumn (xs : Array Nat) : Nat := go 0 xs.size where
     if n = 0 then 0 else if n = 1 then xs[lo]! else
       let h := n / 2; go lo h ||| (go (lo + h) (n - h) <<< (64 * h))
 
-/-- all states of the run, by column, and the result -/
-partial def runTrace (T : Tree) (s0 : List Nat) (max : Nat) : Except String (Array (Array Nat) × Nat) :=
+/-- all states of the run, by column, and the last state -/
+partial def runTrace (T : Tree Unit) (s0 : List Nat) (max : Nat) : Except String (Array (Array Nat) × List Nat) :=
   go s0 0 (s0.toArray.map fun _ => #[])
 where
-  go (s : List Nat) (k : Nat) (cols : Array (Array Nat)) : Except String (Array (Array Nat) × Nat) := do
+  go (s : List Nat) (k : Nat) (cols : Array (Array Nat)) : Except String (Array (Array Nat) × List Nat) := do
     if s.any (· ≥ 9223372036854775808) then throw s!"a register reaches 2^63 after {k} steps"
     if k > max then throw s!"no result after {max} steps (see `tally.maxSteps`)"
     let cols := cols.mapIdx fun i c => c.push (s.getD i 0)
     let a := s.toArray
     match T.step fun i => a.getD i 0 with
-    | .error v => return (cols, v)
-    | .ok s' => go s' (k+1) cols
+    | none => return (cols, s)
+    | some s' => go s' (k+1) cols
 
 /-! ## The proof -/
 
@@ -122,35 +172,49 @@ def codeEqn (f : Expr) (given? : Option Expr) : MetaM Expr := do
   let some eqn ← getUnfoldEqnFor? c (nonRec := true) | throwError "no unfolding equation for `{c}`"
   return mkConst eqn f.constLevels!
 
-/-- A proof of `lhs = v`, where `lhs` is `f` applied to closed arguments, and the value `v`. -/
-def proveByTrace (lhs : Expr) (eqn? : Option Expr) : MetaM (Expr × Nat) := do
+/-- Proof of `lhs = v` by an execution trace, where `lhs` is `f` applied to numerals. -/
+inductive TraceResult where
+  | proof (e : Expr)
+  /-- the result differs from `v` -/
+  | differs
+
+def proveByTrace (lhs v : Expr) (eqn? : Option Expr) : MetaM TraceResult := do
   let f := lhs.getAppFn
   let args := lhs.getAppArgs
+  let α ← inferType lhs
+  unless (← getLevel α) == Level.one do throwError "unsupported result type{indentExpr α}"
+  let decEq ← synthInstance (← mkAppM ``DecidableEq #[α])
+  let s0 ← args.mapM fun a => do
+    let some n ← natLit? a | throwError "not a `Nat` numeral:{indentExpr a}"
+    return n
   let eqn ← codeEqn f eqn?
-  let T ← forallTelescope (← inferType eqn) fun xs ty => do
+  let (T, tree, eqn) ← forallTelescope (← inferType eqn) fun xs ty => do
     let some (_, l, r) := ty.eq? | throwError "not an equation:{indentExpr ty}"
     unless l == mkAppN f xs do throwError "the code equation must have the form `f x y … = …`, got{indentExpr ty}"
     unless xs.size == args.size do throwError "wrong number of arguments in{indentExpr lhs}"
     for x in xs do
       unless ← isDefEq (← inferType x) natE do throwError "only `Nat` arguments are supported"
-    reifyTree f xs r
-  let s0 ← args.mapM fun a => do
-    let some n ← natLit? a | throwError "not a numeral:{indentExpr a}"
-    return n
-  let (cols, v) ← match runTrace T s0.toList (tally.maxSteps.get (← getOptions)) with
+    let R ← reifyTree f xs α r
+    return (R.run, R.tree, ← mkLambdaFVars xs (← mkEqTrans (mkAppN eqn xs) R.proof))
+  let (cols, last) ← match runTrace T s0.toList (tally.maxSteps.get (← getOptions)) with
     | .ok r => pure r
     | .error m => throwError m
-  let state := .forallE `i natE natE .default
+  let state := mkConst ``State
   let row (s : Expr) := (Array.range args.size).map fun i => mkApp s (mkRawNatLit i)
-  let F := .lam `s state (mkAppN f (row (mkBVar 0))) .default
-  let hF := .lam `s state (mkAppN eqn (row (mkBVar 0))) .default
   let lits (l : List Nat) := l.foldr (fun n r => mkApp3 (mkConst ``List.cons [0]) natE (mkRawNatLit n) r)
     (mkApp (mkConst ``List.nil [0]) natE)
+  -- compare the result with `v` first, to tell a false equation from an unsupported trace
+  let lastE := .lam `i natE (mkApp4 (mkConst ``List.getD [0]) natE (lits last) (mkBVar 0) (mkRawNatLit 0)) .default
+  let out := mkAppN (mkConst ``Tree.outB) #[α, decEq, lastE, v, tree]
+  let out ← ofExceptKernelException (Kernel.whnf (← getEnv) {} out)
+  if out.isConstOf ``false then return .differs
+  unless out.isConstOf ``true do throwError "the kernel cannot evaluate the result{indentExpr out}"
+  let F := .lam `s state (mkAppN f (row (mkBVar 0))) .default
+  let hF := .lam `s state (mkAppN eqn (row (mkBVar 0))).headBeta .default
   let refl := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``true)
   let n := (cols.getD 0 #[]).size - 1
-  let pf := mkAppN (mkConst ``trace_sound)
-    #[F, toExpr T, hF, lits (cols.map packColumn).toList, lits s0.toList, mkRawNatLit n, mkRawNatLit v, refl]
-  return (pf, v)
+  return .proof <| mkAppN (mkConst ``trace_sound)
+    #[α, decEq, F, tree, hF, lits (cols.map packColumn).toList, lits s0.toList, mkRawNatLit n, v, refl]
 
 /-- Adds the proof as a lemma, so that only the kernel looks at it. -/
 def mkKernelLemma (type proof : Expr) (onError : MessageData) : MetaM Expr := do
@@ -163,8 +227,10 @@ def mkKernelLemma (type proof : Expr) (onError : MessageData) : MetaM Expr := do
 /-! ## The interpreter, for everything else -/
 
 /-- `if a = b` and friends on `Nat`, as a `Bool` the kernel computes directly -/
-private def natTest? (c : Expr) : MetaM (Option Expr) := do
+private def natTest? (c : Expr) : MetaM (Option (Name × Expr)) := do
   let isNat (ty : Expr) := ty.cleanupAnnotations.isConstOf ``Nat
+  if let some (ty, b, t) := c.eq? then
+    if ty.isConstOf ``Bool && t.isConstOf ``true then return some (``iteBool, b)
   let some (ty, g) := (match_expr c with
     | Eq ty a b => some (ty, mkApp2 (mkConst ``Nat.beq) a b)
     | LT.lt ty _ a b => some (ty, mkApp2 (mkConst ``Nat.ble) (mkApp (mkConst ``Nat.succ) a) b)
@@ -172,7 +238,7 @@ private def natTest? (c : Expr) : MetaM (Option Expr) := do
     | LE.le ty _ a b => some (ty, mkApp2 (mkConst ``Nat.ble) a b)
     | GE.ge ty _ a b => some (ty, mkApp2 (mkConst ``Nat.ble) b a)
     | _ => none : Option (Expr × Expr)) | return none
-  return if isNat ty then some g else none
+  return if isNat ty then some (``iteB, g) else none
 
 /-- Rewrites a body into a form the kernel evaluates quickly:
 * every call `f a b …` becomes `forceN a fun a' => … tramp (ih a' b' …)`, forcing the `Nat`s;
@@ -183,8 +249,8 @@ private partial def strictBody (f ih : Expr) (arity : Nat) (e : Expr) : MetaM Ex
     let nat2 (T : Expr) (op : Name) (a b : Expr) : MetaM TransformStep :=
       return if T.isConstOf ``Nat then .done (mkApp2 (mkConst op) a b) else .continue
     let test (α c x y : Expr) : MetaM TransformStep := do
-      let some g ← natTest? c | return .continue
-      return .done (mkApp4 (mkConst ``iteB) α g x y)
+      let some (op, g) ← natTest? c | return .continue
+      return .done (mkApp4 (mkConst op) α g x y)
     match_expr e with
     | OfNat.ofNat T n _ => return if T.isConstOf ``Nat && n.isRawNatLit then .done n else .continue
     | HAdd.hAdd T _ _ _ a b => nat2 T ``Nat.add a b
@@ -227,7 +293,7 @@ def proveByInterp (lhs rhs : Expr) (eqn? : Option Expr) : MetaM Expr := do
       mkLambdaFVars (#[ih] ++ xs) (← strictBody f ih xs.size body)
     -- `body = F f xs`, by removing the annotations again
     let strict := (mkApp F f).beta xs
-    let thms ← #[``forceN_eq, ``tramp_eq, ``iteB_eq, ``iteB_le, ``iteB_lt].foldlM (·.addConst ·) ({} : SimpTheorems)
+    let thms ← #[``forceN_eq, ``tramp_eq, ``iteB_eq, ``iteB_le, ``iteB_lt, ``iteBool_eq].foldlM (·.addConst ·) ({} : SimpTheorems)
     let ctx ← Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
     let (res, _) ← simp strict ctx
     unless ← isDefEq res.expr body do throwError "could not relate the strict body to the source{indentExpr body}"
@@ -255,7 +321,7 @@ def proveByInterp (lhs rhs : Expr) (eqn? : Option Expr) : MetaM Expr := do
 /-- `tally` proves `f a b … = v` for closed arguments, by computation in the kernel. It adds no
 axioms.
 
-* If `f` is a tail-recursive function on `Nat` whose values stay below `2^63`, compiled code records
+* If `f` is tail-recursive with `Nat` arguments that stay below `2^63`, compiled code records
   an execution trace and the kernel checks all steps at once with a few bignum operations.
 * Otherwise the kernel runs `f` step by step, which is much slower.
   `set_option trace.tally true` shows why.
@@ -266,12 +332,11 @@ syntax (name := tallyStx) "tally" (" [" term "]")? : tactic
 /-- proves `lhs = rhs` -/
 def prove (lhs rhs : Expr) (eqn? : Option Expr) : MetaM Expr := do
   let type ← mkEq lhs rhs
-  let byTrace : MetaM Expr := do
-    let some w ← natLit? rhs | throwError "the value is not a `Nat` numeral"
-    let (pf, v) ← proveByTrace lhs eqn?
-    if v = w then
-      mkKernelLemma type pf "the kernel rejected the trace; a value may have reached 2^63 in a branch that was not taken"
-    else return mkConst ``False  -- marks a wrong value
+  let byTrace : MetaM (Option Expr) := do
+    match ← proveByTrace lhs rhs eqn? with
+    | .differs => return none
+    | .proof pf => return some (← mkKernelLemma type pf
+        "the kernel rejected the trace; a value may have reached 2^63 in a branch that was not taken")
   let r ← try
       let pf ← byTrace
       trace[tally] "checked by trace"
@@ -280,12 +345,17 @@ def prove (lhs rhs : Expr) (eqn? : Option Expr) : MetaM Expr := do
       trace[tally] "trace checking does not apply, running step by step: {ex.toMessageData}"
       pure none
   match r with
-  | some pf =>
-    if pf.isConstOf ``False then throwError "`tally` found that this equation is false{indentExpr type}"
-    return pf
+  | some (some pf) => return pf
+  | some none => throwError "`tally` found that this equation is false{indentExpr type}"
   | none =>
     mkKernelLemma type (← proveByInterp lhs rhs eqn?)
       m!"the kernel could not confirm{indentExpr type}\nThe equation may be false, or evaluation may be stuck or too deep."
+
+/-- a numeral or a constructor application -/
+private def isValue (e : Expr) : MetaM Bool := do
+  if (← natLit? e).isSome then return true
+  let some c := e.consumeMData.getAppFn.constName? | return false
+  return (← getEnv).isConstructor c
 
 @[tactic tallyStx] def evalTally : Tactic
   | `(tactic| tally $[[$h]]?) => withMainContext do
@@ -294,7 +364,7 @@ def prove (lhs rhs : Expr) (eqn? : Option Expr) : MetaM Expr := do
     let some (_, l, r) := ty.eq? | throwError "`tally` expects an equation, got{indentExpr ty}"
     if ty.hasFVar || ty.hasMVar then throwError "the goal must be closed:{indentExpr ty}"
     let eqn? ← h.mapM fun h => do instantiateMVars (← elabTerm h none)
-    if (← natLit? l).isSome && (← natLit? r).isNone then
+    if (← isValue l) && !(← isValue r) then
       goal.assign (← mkEqSymm (← prove r l eqn?))
     else goal.assign (← prove l r eqn?)
   | _ => throwUnsupportedSyntax
