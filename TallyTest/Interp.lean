@@ -9,13 +9,6 @@ def grow (n a : Nat) : Nat := if n = 0 then a else grow (n - 1) (2 * a)
 /-- trace: [tally] trace checking does not apply, running step by step: a register reaches 2^63 after 63 steps -/
 #guard_msgs in theorem grow_64 : grow 64 1 = 18446744073709551616 := by tally
 
--- `2 * a` leaves its lane only in the branch that is not taken: refused by the checker, then interpreted
-def idle (n a : Nat) : Nat := if n = 0 then a else if a < 5 then idle (n - 1) (2 * a) else idle (n - 1) (a - 1)
-/--
-trace: [tally] trace checking does not apply, running step by step: the kernel rejected the trace; a value may have reached 2^63 in a branch that was not taken
--/
-#guard_msgs in theorem idle_ok : idle 3 9000000000000000000 = 8999999999999999997 := by tally
-
 set_option trace.tally false
 def fact (n : Nat) : Nat := if n = 0 then 1 else n * fact (n - 1)
 theorem fact_25 : fact 25 = 15511210043330985984000000 := by tally

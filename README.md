@@ -10,13 +10,13 @@ def sum (b a : Nat) : Nat := if b = 0 then a else sum (b - 1) (a + b)
 
 theorem sum_1e6 : sum 1000000 0 = 500000500000 := by tally
 
-/-- every `k, …, 2, 1` reaches 1 under the Collatz map -/
-def collatzOk (k n : Nat) : Bool :=
-  if n == 1 then (if k == 1 then true else collatzOk (k - 1) (k - 1))
-  else if n % 2 == 1 then collatzOk k (3 * n + 1) else collatzOk k (n / 2)
-partial_fixpoint
+/-- no number from `d` up to the square root of `n` divides `n` -/
+def noDivisor (n d : Nat) : Bool :=
+  if n < d * d then true else if d ∣ n then false else noDivisor n (d + 1)
+termination_by n + 1 - d
+decreasing_by have := Nat.le_mul_self d; omega
 
-theorem collatzOk_20000 : collatzOk 20000 20000 = true := by tally
+theorem noDivisor_1e12 : noDivisor 1000000000039 2 = true := by tally
 ```
 
 **Status: early.** Tested with Lean v4.38.0-rc2 only.
@@ -34,14 +34,18 @@ This applies when `f`
 
 * is tail-recursive with `Nat` arguments. A recursive call under `&&` or `||`, as in
   `check n && f (n - 1)`, counts as a tail call;
-* computes the new arguments with `+`, `-`, multiplication by a constant, and `/` and `%` by a power
-  of 2;
+* computes the new arguments with `+`, `-`, `*`, `/` and `%`;
 * branches with `if`, `bif`, `&&` and `||` on comparisons of such expressions, written as propositions
-  (`=`, `<`, `∧`, …) or as `Bool`s (`==`, `!=`, `&&`, …);
-* keeps every argument and intermediate value below `2^63`, also in branches that are not taken.
+  (`=`, `<`, `∣`, `∧`, …) or as `Bool`s (`==`, `!=`, `&&`, …);
+* keeps every argument and intermediate value below `2^63`.
 
 The result can have any type with decidable equality, such as `Nat`, `Bool`, `Nat × Nat` or
 `List Nat`, and can be any expression. The kernel evaluates it once, on the last state.
+
+The kernel multiplies two columns bit by bit, over the bits of the smaller factor. If one factor is the
+same at every step, such as a modulus, one multiplication is enough. For `/` and `%`, the compiled code
+supplies the quotients, and the kernel only checks them. Long traces are checked in chunks of 65,536
+steps (262,144 without such operations), to limit memory use.
 
 **Fallback.** For any other `f`, the kernel runs `f` step by step, in a form that it evaluates
 strictly and without using up the stack. This is much slower. `set_option trace.tally true`
@@ -65,22 +69,26 @@ Time for the whole `theorem` command, sum loop with 100,000 steps:
 |---|---|---|
 | 34 ms | 1.3 s | 2.2 s |
 
-`Bool` checkers, whole `theorem` command:
+Other loops, whole `theorem` command. `noDivisor` is defined above, `lcg` is in
+`TallyTest/Arith.lean` (here without its third argument), and `collatzOk` is in `TallyTest/Bool.lean`:
 
 | | `tally`, trace | `decide +kernel` |
 |---|---|---|
 | `check n && f (n - 1)`, 20,000 steps | 12 ms | 507 ms |
-| `collatzOk 20000 20000`, 1,854,633 steps | 860 ms | cannot evaluate `partial_fixpoint` |
+| `x ↦ (x * 48271 + 11) % 2147483647`, 100,000 steps | 50 ms | 3.0 s |
+| `noDivisor 1000000000039 2`, 999,999 steps | 0.9 s | not measured |
+| `collatzOk 20000 20000`, 1,854,633 steps | 0.86 s | cannot evaluate `partial_fixpoint` |
 
 The HOL4 column runs the interpreter from HOL4's kernel by itself (`bench/hol4_exec.sml`), not a full
 HOL4 session.
 
 ## Limits
 
-* The trace is stored in the proof: 8 bytes per step and argument, so 16 MB for the first example.
+* The trace is stored in the proof: 8 bytes per step for each argument and each `/` or `%`, so 16 MB
+  for the first example. Division by a constant power of 2 stores nothing.
 * Proofs with very long traces are slow to export for external checkers, which use decimal numerals.
-* List or pair arguments, calls to other recursive functions inside the loop, and products or quotients
-  of two variables use the fallback. So do definitions by pattern matching, unless you supply an equation with `if`.
+* List or pair arguments and calls to other recursive functions inside the loop use the fallback. So do
+  definitions by pattern matching, unless you supply an equation with `if`.
 
 ## Layout
 

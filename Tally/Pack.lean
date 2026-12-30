@@ -98,6 +98,14 @@ theorem pack_lane (X n : Nat) : pack (lane X) n = X % 𝕎^n := by
     rw [pack, pack_congr (fun t _ => lane_succ X t), ih, Nat.pow_succ, Nat.mul_comm (𝕎^n), Nat.mod_mul]
     simp [lane]
 
+theorem pack_lt {f : Nat → Nat} {n : Nat} (hf : ∀ t, t < n → f t < 𝕎) : pack f n < 𝕎^n := by
+  induction n generalizing f with
+  | zero => rw [pack, Nat.pow_zero]; decide
+  | succ n ih =>
+    have := ih (f := fun t => f (t+1)) (fun t ht => hf (t+1) (by omega))
+    have := hf 0 (by omega)
+    rw [pack, Nat.pow_succ]; omega
+
 theorem pack_lane_succ (X n : Nat) : pack (fun t => lane X (t+1)) n = X / 𝕎 % 𝕎^n := by
   rw [pack_congr (fun t _ => lane_succ X t), pack_lane]
 
