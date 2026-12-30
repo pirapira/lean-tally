@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Lean ${{ matrix.lean }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lean: v4.37.1      # latest stable release
+          - lean: v4.38.0-rc2  # current release candidate, as in `lean-toolchain`
+            recheck: true
+    steps:
+      - uses: actions/checkout@v7
+      - name: Select the Lean version
+        run: echo "leanprover/lean4:${{ matrix.lean }}" > lean-toolchain
+      # the library, the tests and the experiments; warnings count as errors
+      - uses: leanprover/lean-action@v1
+        with:
+          auto-config: false
+          build: true
+          build-args: --wfail
+          use-github-cache: false
+      - name: Recheck proofs with other checkers
+        if: matrix.recheck
+        run: scripts/check.sh

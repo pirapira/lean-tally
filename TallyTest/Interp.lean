@@ -14,7 +14,7 @@ def fact (n : Nat) : Nat := if n = 0 then 1 else n * fact (n - 1)
 theorem fact_25 : fact 25 = 15511210043330985984000000 := by tally
 def ack (m n : Nat) : Nat := if m = 0 then n + 1 else if n = 0 then ack (m - 1) 1 else ack (m - 1) (ack m (n - 1))
 termination_by (m, n)
-decreasing_by all_goals simp [Prod.lex_iff]; omega
+decreasing_by all_goals first | exact Prod.Lex.left _ _ (by omega) | exact Prod.Lex.right _ (by omega)
 theorem ack_2_9 : ack 2 9 = 21 := by tally
 def gcd' (a b : Nat) : Nat := if _h : b = 0 then a else gcd' b (a % b)
 termination_by b

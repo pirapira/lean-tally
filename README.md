@@ -19,7 +19,7 @@ decreasing_by have := Nat.le_mul_self d; omega
 theorem noDivisor_1e12 : noDivisor 1000000000039 2 = true := by tally
 ```
 
-**Status: early.** Tested with Lean v4.38.0-rc2 only.
+**Status: early.** Tested with Lean v4.37.1 and v4.38.0-rc2, from the same source.
 
 ## How it works
 
@@ -98,9 +98,11 @@ HOL4 session.
 * `Tally/Force.lean`: evaluation control for the fallback
 * `Tally/Tactic.lean`: the tactic (untrusted)
 * `TallyTest/`: tests, including traces that must be rejected
+* `scripts/check.sh`: rechecks proofs with other checkers
 * `Experiments/`: the first hand-written prototypes
 
-Build and test with `lake build`.
+Build and test with `lake build`. `scripts/check.sh` then rechecks the soundness theorems and most test
+proofs with `leanchecker`, `leanchecker-paranoid` and `con-leche`, which come with Lean.
 
 ## Licence
 

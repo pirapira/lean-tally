@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Rechecks the soundness theorems and the proofs that `tally` built in the tests: exports them and runs
+# three checkers that come with Lean. `TallyTest/Large.lean` is left out, because exporting its
+# million-step traces takes too long. Run `lake build` first. Needs Lean v4.38.0-rc2 or newer: older
+# versions also work, but take minutes to write the large numbers.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# the checkers are not all in elan's `bin`, so use the toolchain's own
+PATH="$(lean --print-prefix)/bin:$PATH"
+export LEAN_PATH="$PWD/.lake/build/lib/lean"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+check() {   # name, module, theorems
+  local name=$1 module=$2; shift 2
+  [ $# -gt 0 ] || { echo "$name: no theorems found"; return 1; }
+  # without `LEAN_ABORT_ON_PANIC`, a missing theorem would only be reported, not make the export fail
+  LEAN_ABORT_ON_PANIC=1 leanexport "$module" -- "$@" > "$out/$name.ndjson" 2> "$out/$name.log" ||
+    { grep -v '^/\|^backtrace\|^leanexport(' "$out/$name.log"; echo "$name: export failed"; return 1; }
+  local file="$out/$name.ndjson" failed=0
+  leanchecker --silent --from-export "$file" || { echo "$name: rejected by leanchecker"; failed=1; }
+  leanchecker-paranoid --silent --from-export "$file" || { echo "$name: rejected by leanchecker-paranoid"; failed=1; }
+  con-leche "$file" > "$out/$name.log" 2>&1 || { cat "$out/$name.log"; echo "$name: rejected by con-leche"; failed=1; }
+  [ $failed -eq 0 ] || return 1
+  echo "$name: $# theorems accepted"
+}
+
+pids=()
+check soundness Tally Tally.trace_sound Tally.result_sound Tally.fuelFix_eq & pids+=($!)
+for t in Basic Bool Arith Interp Equations Stress; do
+  mapfile -t names < <(grep -oP '^(#guard_msgs in )?(set_option \S+ \S+ in )?theorem \K\S+' "TallyTest/$t.lean")
+  check "$t" "TallyTest.$t" "${names[@]}" & pids+=($!)
+done
+status=0
+for p in "${pids[@]}"; do wait "$p" || status=1; done
+exit $status
