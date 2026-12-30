@@ -1,0 +1,14 @@
+name = "tally"
+defaultTargets = ["Tally", "TallyTest", "Experiments"]
+
+[[lean_lib]]
+name = "Tally"
+precompileModules = true
+
+[[lean_lib]]
+name = "Experiments"
+globs = ["Experiments.+"]
+
+[[lean_lib]]
+name = "TallyTest"
+globs = ["TallyTest.+"]
